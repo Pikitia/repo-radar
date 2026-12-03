@@ -936,6 +936,41 @@ describe("App UI smoke", () => {
     expect(commitOrder).toBeLessThan(pushOrder);
   });
 
+  it.each(["Commit and Push", "Do Everything"])("recovers from exhausted AI credits with %s", async (action) => {
+    const api = installApi();
+    const staged = ["src/app.ts", "package.json"];
+    vi.mocked(api.getCommitPreview)
+      .mockResolvedValueOnce({
+        blockers: [], staged: ["src/app.ts"], unstaged: [], untracked: [], aiAvailable: true,
+        packageVersion: { path: "package.json", current: "1.0.2", next: "1.0.3" }
+      })
+      .mockResolvedValue({
+        blockers: [], staged, unstaged: [], untracked: [], aiAvailable: true,
+        packageVersion: { path: "package.json", current: "1.0.3", next: "1.0.4" }
+      });
+    vi.mocked(api.generateCommitMessage).mockRejectedValue(new Error(
+      `Error invoking remote method 'commit:generateMessage': Error: AI provider returned 429: { "error": { "type": "insufficient_quota", "code": "credit_balance_exhausted" } }`
+    ));
+    render(<App />);
+
+    fireEvent.click(await screen.findByText("Commit"));
+    fireEvent.click(await screen.findByText("Do Everything"));
+
+    expect(await screen.findByText(/API quota is exhausted.*Enter a commit message/)).toBeInTheDocument();
+    expect(screen.queryByText("Generating AI commit message...")).not.toBeInTheDocument();
+    expect(api.generateCommitMessage).toHaveBeenCalledWith(sampleRepo.absolutePath, staged);
+    expect(api.commit).not.toHaveBeenCalled();
+    expect(api.push).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByPlaceholderText("Commit message"), { target: { value: "Update app" } });
+    fireEvent.click(screen.getByRole("button", { name: action }));
+
+    await waitFor(() => expect(api.push).toHaveBeenCalledWith(sampleRepo.absolutePath));
+    expect(api.commit).toHaveBeenCalledExactlyOnceWith(sampleRepo.absolutePath, "Update app");
+    expect(api.generateCommitMessage).toHaveBeenCalledTimes(1);
+    expect(api.bumpPackageVersion).toHaveBeenCalledTimes(1);
+  });
+
   it("runs npm update in a closeable output tab and prevents duplicate runs", async () => {
     const api = installApi();
     let commandListener: ((event: NpmCommandEvent) => void) | null = null;

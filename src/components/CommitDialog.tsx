@@ -37,6 +37,7 @@ export function CommitDialog({ repo, syncReason, onSyncCommit, onClose, onCommit
   const [busy, setBusy] = useState(false);
   const [bumpVersion, setBumpVersion] = useState(!syncReason);
   const [doEverythingStep, setDoEverythingStep] = useState<string | null>(null);
+  const draftMessage = message.trim();
 
   const stagedSelected = useMemo(() => [...selected].filter((file) => preview?.staged.includes(file)), [selected, preview]);
   const options = useMemo(() => {
@@ -133,13 +134,25 @@ export function CommitDialog({ repo, syncReason, onSyncCommit, onClose, onCommit
     await unstageFiles(stagedSelected);
   }
 
+  async function requestAiMessage(files: string[]) {
+    try {
+      return await window.repoRadar.generateCommitMessage(repo.absolutePath, files);
+    } catch (err) {
+      const details = err instanceof Error ? err.message : String(err);
+      const reason = /\b(?:insufficient_quota|credit_balance_exhausted)\b/.test(details)
+        ? "The AI provider’s API quota is exhausted."
+        : details;
+      throw new Error(`${reason} Enter a commit message to continue.`);
+    }
+  }
+
   async function generateMessage() {
     if (!preview) return;
     setBusy(true);
     setError(null);
     setDoEverythingStep(null);
     try {
-      setMessage(await window.repoRadar.generateCommitMessage(repo.absolutePath, preview.staged));
+      setMessage(await requestAiMessage(preview.staged));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -153,13 +166,13 @@ export function CommitDialog({ repo, syncReason, onSyncCommit, onClose, onCommit
     setDoEverythingStep(null);
     try {
       if (onSyncCommit) {
-        await onSyncCommit(selectedToStage, message.trim());
+        await onSyncCommit(selectedToStage, draftMessage);
         return;
       }
       if (bumpVersion && preview?.packageVersion) {
         await window.repoRadar.bumpPackageVersion(repo.absolutePath);
       }
-      const committed = await window.repoRadar.commit(repo.absolutePath, message.trim());
+      const committed = await window.repoRadar.commit(repo.absolutePath, draftMessage);
       onCommitted(committed);
       if (pushAfterCommit) {
         try {
@@ -182,7 +195,6 @@ export function CommitDialog({ repo, syncReason, onSyncCommit, onClose, onCommit
     if (!preview) return;
     setBusy(true);
     setError(null);
-    setBumpVersion(true);
     try {
       let nextPreview = preview;
       const filesToStage = [...new Set([...nextPreview.unstaged, ...nextPreview.untracked])];
@@ -192,18 +204,22 @@ export function CommitDialog({ repo, syncReason, onSyncCommit, onClose, onCommit
         nextPreview = await loadPreview();
       }
 
-      if (nextPreview.packageVersion) {
+      if (bumpVersion && nextPreview.packageVersion) {
         setDoEverythingStep(`Bumping ${nextPreview.packageVersion.path} to ${nextPreview.packageVersion.next}...`);
         await window.repoRadar.bumpPackageVersion(repo.absolutePath);
+        setBumpVersion(false);
         nextPreview = await loadPreview();
       }
 
-      setDoEverythingStep("Generating AI commit message...");
-      const generatedMessage = await window.repoRadar.generateCommitMessage(repo.absolutePath, nextPreview.staged);
-      setMessage(generatedMessage);
+      let commitMessage = draftMessage;
+      if (!commitMessage) {
+        setDoEverythingStep("Generating AI commit message...");
+        commitMessage = (await requestAiMessage(nextPreview.staged)).trim();
+        setMessage(commitMessage);
+      }
 
       setDoEverythingStep("Committing changes...");
-      const committed = await window.repoRadar.commit(repo.absolutePath, generatedMessage.trim());
+      const committed = await window.repoRadar.commit(repo.absolutePath, commitMessage);
       onCommitted(committed);
 
       setDoEverythingStep("Pushing commit...");
@@ -212,6 +228,7 @@ export function CommitDialog({ repo, syncReason, onSyncCommit, onClose, onCommit
       setDoEverythingStep("Done.");
       onClose();
     } catch (err) {
+      setDoEverythingStep(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -220,8 +237,13 @@ export function CommitDialog({ repo, syncReason, onSyncCommit, onClose, onCommit
 
   const blockers = preview?.blockers ?? [];
   const willStageVersion = Boolean(bumpVersion && preview?.packageVersion);
-  const canCommit = Boolean(message.trim()) && ((preview?.staged.length ?? 0) > 0 || willStageVersion || (syncReason && selectedToStage.length > 0)) && blockers.length === 0 && !busy;
-  const canDoEverything = Boolean(preview?.aiAvailable) && ((preview?.staged.length ?? 0) > 0 || stageableFiles.length > 0 || Boolean(preview?.packageVersion)) && blockers.length === 0 && !busy;
+  const canCommit = Boolean(draftMessage) && ((preview?.staged.length ?? 0) > 0 || willStageVersion || (syncReason && selectedToStage.length > 0)) && blockers.length === 0 && !busy;
+  const canDoEverything = Boolean(draftMessage || preview?.aiAvailable) && ((preview?.staged.length ?? 0) > 0 || stageableFiles.length > 0 || willStageVersion) && blockers.length === 0 && !busy;
+  const doEverythingTitle = draftMessage
+    ? "Stage all changes, apply the selected version bump, commit with your message, and push."
+    : preview?.aiAvailable
+      ? "Stage all changes, apply the selected version bump, generate an AI message, commit, and push."
+      : "Enter a commit message to continue.";
 
   return (
     <RepositoryDialog titleId="repo-commit-title" busy={busy} onClose={onClose}>
@@ -287,7 +309,7 @@ export function CommitDialog({ repo, syncReason, onSyncCommit, onClose, onCommit
                   {!syncReason && <button title="Commit staged changes and push the current branch" className="primary" disabled={!canCommit} onClick={() => doCommit(true)}>Commit and Push</button>}
                 </div>
                 {!syncReason && <div className="do-everything-actions">
-                  <button className="primary do-everything-button" disabled={!canDoEverything} title={preview.aiAvailable ? "Stage all changes, bump version, generate an AI message, commit, and push." : "AI provider unavailable."} onClick={doEverything}>
+                  <button className="primary do-everything-button" disabled={!canDoEverything} title={doEverythingTitle} onClick={doEverything}>
                     Do Everything
                   </button>
                   {doEverythingStep && <p className="do-everything-status">{doEverythingStep}</p>}
